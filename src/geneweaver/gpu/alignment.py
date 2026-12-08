@@ -2,11 +2,10 @@
 """Parallel CRISPR off-target alignment using an OpenCL GPU."""
 
 from dataclasses import dataclass
+from functools import lru_cache
 
 import numpy as np
 import pyopencl as cl
-
-
 @dataclass(frozen=True)
 class GPUOffTargetHit:
     position: int
@@ -92,15 +91,25 @@ _BASE_TO_CODE = {
     "T": 3,
     "N": 4,
 }
+_ENCODING_TABLE = np.full(256, 255, dtype=np.uint8)
+GPU_BATCH_SIZE = 250_000
+for base, code in _BASE_TO_CODE.items():
+    _ENCODING_TABLE[ord(base)] = code
 
 
 def _encode(sequence):
-    """Encode DNA bases as uint8 values."""
-    return np.array(
-        [_BASE_TO_CODE[base] for base in sequence],
+    """Encode DNA bases using vectorized NumPy lookup."""
+    raw = np.frombuffer(
+        sequence.encode("ascii"),
         dtype=np.uint8,
     )
 
+    encoded = _ENCODING_TABLE[raw]
+
+    if np.any(encoded == 255):
+        raise ValueError("Sequence contains an invalid DNA base.")
+
+    return encoded
 
 def _get_opencl_gpu():
     """Find the first available OpenCL GPU."""
@@ -114,27 +123,9 @@ def _get_opencl_gpu():
 
     raise RuntimeError("No OpenCL GPU device available.")
 
-
-def _scan_one_strand(
-    sequence,
-    guide,
-    pam_pattern,
-    max_mismatches,
-):
-    """Scan all possible alignment positions on one strand."""
-
-    guide_length = len(guide)
-    pam_length = len(pam_pattern)
-    window_length = guide_length + pam_length
-    reference_length = len(sequence)
-
-    if reference_length < window_length:
-        return []
-
-    reference_data = _encode(sequence)
-    guide_data = _encode(guide)
-    pam_data = _encode(pam_pattern)
-
+@lru_cache(maxsize=1)
+def _get_opencl_resources():
+    """Create and cache OpenCL resources for repeated alignment calls."""
     device = _get_opencl_gpu()
     context = cl.Context(devices=[device])
     queue = cl.CommandQueue(context)
@@ -144,28 +135,30 @@ def _scan_one_strand(
         ALIGNMENT_KERNEL,
     ).build()
 
-    candidate_count = reference_length - window_length + 1
+    kernel = cl.Kernel(program, "scan_alignment")
 
-    hit_flags = np.zeros(candidate_count, dtype=np.int32)
-    mismatch_counts = np.zeros(candidate_count, dtype=np.int32)
+    return context, queue, kernel
 
-    flags_buffer = cl.Buffer(
-        context,
-        cl.mem_flags.WRITE_ONLY,
-        hit_flags.nbytes,
-    )
+def _scan_one_strand(
+    sequence,
+    guide,
+    pam_pattern,
+    max_mismatches,
+):
+    """Scan one strand using bounded GPU batches."""
 
-    mismatch_buffer = cl.Buffer(
-        context,
-        cl.mem_flags.WRITE_ONLY,
-        mismatch_counts.nbytes,
-    )
+    guide_length = len(guide)
+    pam_length = len(pam_pattern)
+    window_length = guide_length + pam_length
+    reference_length = len(sequence)
 
-    reference_buffer = cl.Buffer(
-        context,
-        cl.mem_flags.READ_ONLY | cl.mem_flags.COPY_HOST_PTR,
-        hostbuf=reference_data,
-    )
+    if reference_length < window_length:
+        return []
+
+    context, queue, kernel = _get_opencl_resources()
+
+    guide_data = _encode(guide)
+    pam_data = _encode(pam_pattern)
 
     guide_buffer = cl.Buffer(
         context,
@@ -179,38 +172,87 @@ def _scan_one_strand(
         hostbuf=pam_data,
     )
 
-    program.scan_alignment(
-        queue,
-        (candidate_count,),
-        None,
-        reference_buffer,
-        guide_buffer,
-        pam_buffer,
-        flags_buffer,
-        mismatch_buffer,
-        np.int32(reference_length),
-        np.int32(guide_length),
-        np.int32(pam_length),
-        np.int32(max_mismatches),
-    )
-
-    cl.enqueue_copy(queue, hit_flags, flags_buffer)
-    cl.enqueue_copy(queue, mismatch_counts, mismatch_buffer).wait()
-
+    candidate_count = reference_length - window_length + 1
     hits = []
 
-    for start in np.flatnonzero(hit_flags):
-        start = int(start)
-        pam_start = start + guide_length
-
-        hits.append(
-            (
-                start,
-                int(mismatch_counts[start]),
-                sequence[start:pam_start],
-                sequence[pam_start:pam_start + pam_length],
-            )
+    for batch_start in range(0, candidate_count, GPU_BATCH_SIZE):
+        batch_count = min(
+            GPU_BATCH_SIZE,
+            candidate_count - batch_start,
         )
+
+        # Include the trailing bases required by the final
+        # candidate window in this batch.
+        sequence_end = batch_start + batch_count + window_length - 1
+        batch_sequence = sequence[batch_start:sequence_end]
+
+        reference_data = _encode(batch_sequence)
+
+        hit_flags = np.zeros(batch_count, dtype=np.int32)
+        mismatch_counts = np.zeros(batch_count, dtype=np.int32)
+
+        reference_buffer = cl.Buffer(
+            context,
+            cl.mem_flags.READ_ONLY | cl.mem_flags.COPY_HOST_PTR,
+            hostbuf=reference_data,
+        )
+
+        flags_buffer = cl.Buffer(
+            context,
+            cl.mem_flags.WRITE_ONLY,
+            hit_flags.nbytes,
+        )
+
+        mismatch_buffer = cl.Buffer(
+            context,
+            cl.mem_flags.WRITE_ONLY,
+            mismatch_counts.nbytes,
+        )
+
+        kernel(
+            queue,
+            (batch_count,),
+            None,
+            reference_buffer,
+            guide_buffer,
+            pam_buffer,
+            flags_buffer,
+            mismatch_buffer,
+            np.int32(len(batch_sequence)),
+            np.int32(guide_length),
+            np.int32(pam_length),
+            np.int32(max_mismatches),
+        )
+
+        cl.enqueue_copy(queue, hit_flags, flags_buffer)
+        cl.enqueue_copy(
+            queue,
+            mismatch_counts,
+            mismatch_buffer,
+        ).wait()
+
+        for local_start in np.flatnonzero(hit_flags):
+            local_start = int(local_start)
+            start = batch_start + local_start
+            pam_start = start + guide_length
+
+            hits.append(
+                (
+                    start,
+                    int(mismatch_counts[local_start]),
+                    sequence[start:pam_start],
+                    sequence[
+                        pam_start:pam_start + pam_length
+                    ],
+                )
+            )
+
+        reference_buffer.release()
+        flags_buffer.release()
+        mismatch_buffer.release()
+
+    guide_buffer.release()
+    pam_buffer.release()
 
     return hits
 
