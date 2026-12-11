@@ -3,7 +3,6 @@
 
 from dataclasses import dataclass
 from functools import lru_cache
-
 import numpy as np
 import pyopencl as cl
 @dataclass(frozen=True)
@@ -15,7 +14,7 @@ class GPUOffTargetHit:
     pam: str
 
 
-ALIGNMENT_KERNEL = """
+ALIGNMENT_KERNEL = r"""
 __kernel void scan_alignment(
     __global const uchar *reference,
     __global const uchar *guide,
@@ -34,47 +33,36 @@ __kernel void scan_alignment(
     if (start + window_length > reference_length)
         return;
 
-    int mismatches = 0;
-
-    // Compare the protospacer against the guide.
-    for (int i = 0; i < guide_length; i++)
-    {
-        if (reference[start + i] != guide[i])
-        {
-            mismatches++;
-
-            if (mismatches > max_mismatches)
-            {
-                hit_flags[start] = 0;
-                mismatch_counts[start] = mismatches;
-                return;
-            }
-        }
-    }
-
-    // Validate the PAM.
+    // Step 1: Check PAM first to reject unlikely candidates early.
     int pam_start = start + guide_length;
 
-    for (int i = 0; i < pam_length; i++)
-    {
+    for (int i = 0; i < pam_length; i++) {
         uchar observed = reference[pam_start + i];
         uchar expected = pam_pattern[i];
 
-        // Code 4 represents N: it matches only A, C, G, or T.
-        if (expected == 4)
-        {
-            if (observed > 3)
-            {
+        if (expected == 4) {
+            if (observed > 3) {
                 hit_flags[start] = 0;
-                mismatch_counts[start] = mismatches;
                 return;
             }
         }
-        else if (observed != expected)
-        {
+        else if (observed != expected) {
             hit_flags[start] = 0;
-            mismatch_counts[start] = mismatches;
             return;
+        }
+    }
+
+    // Step 2: Compare guide only when PAM is valid.
+    int mismatches = 0;
+
+    for (int i = 0; i < guide_length; i++) {
+        if (reference[start + i] != guide[i]) {
+            mismatches++;
+
+            if (mismatches > max_mismatches) {
+                hit_flags[start] = 0;
+                return;
+            }
         }
     }
 
@@ -174,12 +162,29 @@ def _scan_one_strand(
 
     candidate_count = reference_length - window_length + 1
     hits = []
+    max_batch_count = min(candidate_count, GPU_BATCH_SIZE)
+    max_reference_bytes = max_batch_count + window_length - 1
 
+    reference_buffer = cl.Buffer(
+        context,
+        cl.mem_flags.READ_ONLY,
+        max_reference_bytes,
+    )
+
+    flags_buffer = cl.Buffer(
+        context,
+        cl.mem_flags.WRITE_ONLY,
+        max_batch_count * np.dtype(np.int32).itemsize,
+    )
+
+    mismatch_buffer = cl.Buffer(
+        context,
+        cl.mem_flags.WRITE_ONLY,
+        max_batch_count * np.dtype(np.int32).itemsize,)
     for batch_start in range(0, candidate_count, GPU_BATCH_SIZE):
         batch_count = min(
             GPU_BATCH_SIZE,
-            candidate_count - batch_start,
-        )
+            candidate_count - batch_start,)
 
         # Include the trailing bases required by the final
         # candidate window in this batch.
@@ -187,28 +192,14 @@ def _scan_one_strand(
         batch_sequence = sequence[batch_start:sequence_end]
 
         reference_data = _encode(batch_sequence)
+        cl.enqueue_copy(
+            queue,
+            reference_buffer,
+            reference_data,
+        )
 
         hit_flags = np.zeros(batch_count, dtype=np.int32)
         mismatch_counts = np.zeros(batch_count, dtype=np.int32)
-
-        reference_buffer = cl.Buffer(
-            context,
-            cl.mem_flags.READ_ONLY | cl.mem_flags.COPY_HOST_PTR,
-            hostbuf=reference_data,
-        )
-
-        flags_buffer = cl.Buffer(
-            context,
-            cl.mem_flags.WRITE_ONLY,
-            hit_flags.nbytes,
-        )
-
-        mismatch_buffer = cl.Buffer(
-            context,
-            cl.mem_flags.WRITE_ONLY,
-            mismatch_counts.nbytes,
-        )
-
         kernel(
             queue,
             (batch_count,),
@@ -223,6 +214,8 @@ def _scan_one_strand(
             np.int32(pam_length),
             np.int32(max_mismatches),
         )
+        queue.finish()
+
 
         cl.enqueue_copy(queue, hit_flags, flags_buffer)
         cl.enqueue_copy(
@@ -230,6 +223,7 @@ def _scan_one_strand(
             mismatch_counts,
             mismatch_buffer,
         ).wait()
+
 
         for local_start in np.flatnonzero(hit_flags):
             local_start = int(local_start)
@@ -247,15 +241,12 @@ def _scan_one_strand(
                 )
             )
 
-        reference_buffer.release()
-        flags_buffer.release()
-        mismatch_buffer.release()
-
+    reference_buffer.release()
+    flags_buffer.release()
+    mismatch_buffer.release()
     guide_buffer.release()
     pam_buffer.release()
-
     return hits
-
 
 def reverse_complement(sequence):
     """Return the reverse complement of a DNA sequence."""
